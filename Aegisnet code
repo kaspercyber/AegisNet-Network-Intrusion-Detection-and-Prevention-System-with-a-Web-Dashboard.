@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+"""
+AegisNet Web - a browser dashboard for the AegisNet IDS/IPS
+===========================================================
+Put this file in the SAME folder as aegisnet.py, then:
+
+    pip install flask scapy
+    py aegisnet_web.py                 (then open http://127.0.0.1:8001)
+    py aegisnet_web.py --selftest      (automatic checks)
+
+What you can do in the browser
+  1. Run the built-in attack DEMO.
+  2. Upload a Wireshark capture (.pcap / .pcapng) and have AegisNet analyse it.
+  3. Capture live traffic with TShark (it comes with Wireshark) for a few seconds and analyse it.
+  4. Download the HTML report and the JSON alert log.
+
+It only listens on your own computer (127.0.0.1). Do not expose it to a network.
+Only analyse traffic from networks and machines you own or are allowed to test.
+"""
+import argparse
+import collections
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+try:
+    import aegisnet as ag
+except ImportError:
+    sys.exit("Put aegisnet_web.py in the same folder as aegisnet.py.")
+try:
+    from flask import Flask, request, render_template_string, send_file, jsonify, redirect, url_for
+    from markupsafe import Markup
+except ImportError:
+    sys.exit("Flask is not installed. Run:  pip install flask")
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 200 * 1024 * 1024      # 200 MB upload limit
+MAX_PACKETS = 500_000
+LOCK = threading.Lock()
+LAST = {"engine": None, "source": "", "when": None, "error": "", "notice": ""}
+SEV_COL = {"LOW": "cyan", "MEDIUM": "amber", "HIGH": "red", "CRITICAL": "crit"}
+
+
+# --------------------------------------------------------------------------
+# Analysis helpers
+# --------------------------------------------------------------------------
+def parse_whitelist(text):
+    return [x.strip() for x in re.split(r"[,\s]+", text or "") if re.fullmatch(r"[0-9a-fA-F:.]{3,45}", x.strip())]
+
+
+def run_engine(packets, block_level, whitelist):
+    engine = ag.Engine(ag.Config(), ag.Enforcer("dry-run", 300, whitelist), block_level, whitelist, quiet=True)
+    n = 0
+    for p in packets:
+        engine.process(p)
+        n += 1
+        if n >= MAX_PACKETS:
+            break
+    return engine, n >= MAX_PACKETS
+
+
+def store(engine, source, notice=""):
+    with LOCK:
+        LAST.update(engine=engine, source=source, when=dt.datetime.now(), error="", notice=notice)
+
+
+def store_error(msg):
+    with LOCK:
+        LAST.update(error=msg, notice="")
+
+
+def scapy_ok():
+    try:
+        import scapy.all  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def find_tshark():
+    path = shutil.which("tshark")
+    if path:
+        return path
+    for p in (r"C:\Program Files\Wireshark\tshark.exe", r"C:\Program Files (x86)\Wireshark\tshark.exe",
+              "/usr/bin/tshark", "/usr/local/bin/tshark", "/Applications/Wireshark.app/Contents/MacOS/tshark"):
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def tshark_interfaces():
+    ts = find_tshark()
+    if not ts:
+        return []
+    try:
+        out = subprocess.run([ts, "-D"], capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        return []
+    items = []
+    for line in out.splitlines():
+        m = re.match(r"^(\d+)\.\s+(.*)$", line.strip())
+        if m:
+            items.append((m.group(1), m.group(2)))
+    return items
+
+
+def analyse_pcap_file(path, source, block_level, whitelist):
+    if not scapy_ok():
+        store_error("scapy is not installed. Run:  pip install scapy   then restart this app.")
+        return
+    try:
+        engine, capped = run_engine(ag.read_pcap(path), block_level, whitelist)
+    except Exception as exc:
+        store_error(f"Could not read that capture file: {exc}")
+        return
+    notice = f"Stopped after {MAX_PACKETS:,} packets to keep the app fast." if capped else ""
+    if engine.packets == 0:
+        notice = "The file was read, but it contains no IPv4 TCP, UDP or ICMP packets to analyse."
+    store(engine, source, notice)
+
+
+# --------------------------------------------------------------------------
+# Page template
+# --------------------------------------------------------------------------
+BASE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>AegisNet Web</title>
+<style>
+:root{--bg:#0b1220;--panel:#111a2e;--line:#22304d;--text:#e6edf7;--mut:#93a4c0;--teal:#2dd4bf;--red:#f87171;--amber:#fbbf24;--cyan:#22d3ee;--crit:#ef4444}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Segoe UI,Roboto,Arial,sans-serif;line-height:1.5}
+header{border-bottom:1px solid var(--line);padding:14px 22px;display:flex;gap:20px;align-items:center;flex-wrap:wrap}
+header b{font-size:20px;letter-spacing:.5px}header b span{color:var(--teal)}
+nav a{color:var(--mut);text-decoration:none;margin-right:16px}nav a:hover,nav a.on{color:var(--teal)}
+main a{color:var(--teal)}main a button{color:var(--text)}main{max-width:1100px;margin:0 auto;padding:22px}
+h1{margin:0 0 4px}h2{margin:26px 0 10px;font-size:18px}.sub{color:var(--mut);margin:0 0 18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin-bottom:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}
+.stat b{display:block;font-size:30px}.stat span{color:var(--mut);font-size:13px}
+label{display:block;font-weight:600;margin:10px 0 4px;font-size:14px}
+input[type=text],input[type=number],select,input[type=file]{width:100%;padding:9px;border-radius:8px;border:1px solid var(--line);background:#0c1527;color:var(--text)}
+button{background:var(--teal);color:#042;border:0;border-radius:8px;padding:10px 18px;font-weight:700;cursor:pointer;margin-top:12px}
+button.alt{background:#1e2b47;color:var(--text)}button:disabled{opacity:.4;cursor:not-allowed}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{color:var(--mut);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.6px}
+.tag{padding:2px 9px;border-radius:999px;font-size:12px;font-weight:700;color:#06121f}
+.tag.cyan{background:var(--cyan)}.tag.amber{background:var(--amber)}.tag.red{background:var(--red)}.tag.crit{background:var(--crit);color:#fff}
+.bar{background:#0c1527;border-radius:6px;height:12px;overflow:hidden}.bar i{display:block;height:100%;background:var(--teal)}
+.msg{padding:11px 14px;border-radius:10px;margin-bottom:14px}.err{background:#3b1519;border:1px solid #7f1d1d}.note{background:#3a2e10;border:1px solid #7a5b10}
+.mut{color:var(--mut);font-size:13px}code,pre{background:#0c1527;border:1px solid var(--line);border-radius:6px;padding:2px 6px}pre{padding:10px;overflow:auto}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.row form{margin:0}
+</style></head><body>
+<header><b>Aegis<span>Net</span> Web</b><nav>
+<a href="/" class="{{ 'on' if active=='home' }}">Dashboard</a>
+<a href="/guide" class="{{ 'on' if active=='guide' }}">Wireshark guide</a></nav>
+<span class="mut" style="margin-left:auto">IDS/IPS v{{ version }} &middot; local only</span></header>
+<main>{{ body }}</main></body></html>"""
+
+
+def page(body_tpl, active="home", **ctx):
+    body = Markup(render_template_string(body_tpl, **ctx))
+    return render_template_string(BASE, body=body, active=active, version=ag.VERSION)
+
+
+DASH = """
+<h1>Dashboard</h1><p class="sub">Run the demo, upload a Wireshark capture, or capture live traffic. Then review the alerts below.</p>
+{% if err %}<div class="msg err">{{ err }}</div>{% endif %}
+{% if notice %}<div class="msg note">{{ notice }}</div>{% endif %}
+
+<div class="grid">
+ <div class="card"><b>1. Demo</b><p class="mut">Simulated scans, brute force, flood and web attacks. No install needed.</p>
+  <form method="post" action="/demo"><button type="submit">Run attack demo</button></form></div>
+
+ <div class="card"><b>2. Upload a Wireshark capture</b>
+  <form method="post" action="/upload" enctype="multipart/form-data">
+   <label for="f">.pcap or .pcapng file</label><input type="file" id="f" name="capture" accept=".pcap,.pcapng,.cap" required>
+   <div class="row"><div style="flex:1"><label for="bl">Block level</label>
+   <select id="bl" name="block_level">{% for s in levels %}<option {{ 'selected' if s=='HIGH' }}>{{ s }}</option>{% endfor %}</select></div>
+   <div style="flex:2"><label for="wl">Never block these IPs</label><input type="text" id="wl" name="whitelist" placeholder="192.168.1.1, 192.168.1.10"></div></div>
+   <button type="submit" {{ 'disabled' if not scapy }}>Analyse capture</button>
+   {% if not scapy %}<p class="mut">Install scapy first: <code>pip install scapy</code></p>{% endif %}
+  </form></div>
+
+ <div class="card"><b>3. Live capture with TShark</b>
+  {% if ifaces %}
+  <form method="post" action="/capture">
+   <label for="i">Network interface</label>
+   <select id="i" name="iface">{% for n, name in ifaces %}<option value="{{ n }}">{{ n }}. {{ name }}</option>{% endfor %}</select>
+   <label for="s">Capture for (seconds, 5 to 60)</label><input type="number" id="s" name="seconds" value="15" min="5" max="60">
+   <button type="submit" {{ 'disabled' if not scapy }}>Capture and analyse</button>
+  </form>
+  {% else %}<p class="mut">TShark was not found. It is installed with <b>Wireshark</b> (wireshark.org). Install it, tick TShark, and restart this app.
+  On Windows you may need to run VS Code as administrator.</p>{% endif %}</div>
+</div>
+
+{% if r %}
+<h2>Results</h2>
+<p class="mut">Source: <b>{{ r.source }}</b> &middot; analysed {{ r.when }}</p>
+<div class="grid">
+ <div class="card stat"><b>{{ r.packets }}</b><span>packets analysed</span></div>
+ <div class="card stat"><b>{{ r.total }}</b><span>alerts raised</span></div>
+ <div class="card stat"><b>{{ r.blocked|length }}</b><span>sources blocked (simulated)</span></div>
+ <div class="card stat"><b>{{ r.dropped }}</b><span>packets the IPS would drop</span></div>
+</div>
+<div class="row"><a href="/report.html"><button class="alt" type="button">Download HTML report</button></a>
+<a href="/alerts.jsonl"><button class="alt" type="button">Download JSON alert log</button></a></div>
+
+<div class="grid" style="margin-top:14px">
+ <div class="card"><b>Alerts by rule</b><table>{% for name, n, w in r.by_rule %}
+  <tr><td>{{ name }}</td><td style="width:35%"><div class="bar"><i style="width:{{ w }}%"></i></div></td><td>{{ n }}</td></tr>{% endfor %}
+  {% if not r.by_rule %}<tr><td class="mut">No alerts. Traffic looked normal to the rules.</td></tr>{% endif %}</table></div>
+ <div class="card"><b>Top attacking sources</b><table>
+  {% for ip, n in r.top %}<tr><td>{{ ip }}</td><td>{{ n }} alert(s)</td></tr>{% endfor %}
+  {% if not r.top %}<tr><td class="mut">None</td></tr>{% endif %}</table>
+  <b style="display:block;margin-top:12px">Blocked</b>
+  <table>{% for ip, why in r.blocked %}<tr><td>{{ ip }}</td><td>{{ why }}</td></tr>{% endfor %}
+  {% if not r.blocked %}<tr><td class="mut">None</td></tr>{% endif %}</table>
+  <p class="mut">Blocking here is simulated. Real blocking is available only in the command line with <code>--live --enforce</code>.</p></div>
+</div>
+
+<h2>Alert log</h2>
+<div class="row" style="margin-bottom:8px">Filter:
+ <a href="/">All</a>{% for s in levels %}<a href="/?sev={{ s }}">{{ s }}</a>{% endfor %}</div>
+<div class="card" style="overflow:auto"><table>
+<tr><th>Time</th><th>Severity</th><th>Rule</th><th>Source</th><th>Destination</th><th>Detail</th><th>Action</th></tr>
+{% for a in r.rows %}<tr><td>{{ a.time }}</td><td><span class="tag {{ a.col }}">{{ a.severity }}</span></td><td>{{ a.rule }}</td>
+<td>{{ a.src }}</td><td>{{ a.dst }}</td><td>{{ a.detail }}</td><td>{{ a.action }}</td></tr>{% endfor %}
+{% if not r.rows %}<tr><td colspan="7" class="mut">No alerts to show.</td></tr>{% endif %}</table></div>
+{% endif %}
+"""
+
+GUIDE = """
+<h1>Using Wireshark with AegisNet</h1><p class="sub">Wireshark captures and shows packets. AegisNet reads those captures and decides what looks like an attack.</p>
+<div class="card"><b>Option A: capture in Wireshark, analyse here (recommended)</b>
+<ol><li>Open Wireshark, double-click your network interface (for example <b>Wi-Fi</b>) to start capturing.</li>
+<li>Do the activity you want to test, for example run a scan from your Kali VM against your lab target.</li>
+<li>Click the red square to stop.</li>
+<li>Go to <b>File &rarr; Save As</b> and save as <code>.pcapng</code> or <code>.pcap</code>.</li>
+<li>Come back to the Dashboard, upload the file in box 2, and click <b>Analyse capture</b>.</li></ol></div>
+<div class="card"><b>Option B: capture here with TShark</b>
+<p>TShark is the command-line part of Wireshark. If it is installed, box 3 on the Dashboard lists your interfaces. Choose one, set the seconds, and click the button. AegisNet captures, then analyses the result.</p></div>
+<div class="card"><b>Lab setup that works well (VirtualBox)</b>
+<ul><li>Use a <b>Host-only</b> or <b>Internal</b> network so traffic stays on your machine.</li>
+<li>Kali is the attacker and your target VM is the victim. Capture on the host-only adapter.</li>
+<li>Try: <code>nmap -sS &lt;target-ip&gt;</code> (port scan), <code>nmap -sn &lt;subnet&gt;</code> (ping sweep), a few failed SSH logins (brute force).</li></ul>
+<p class="mut">Only test machines you own. Never scan other people's networks.</p></div>
+<div class="card"><b>Reading alerts in Wireshark too</b>
+<p>When AegisNet flags an IP, copy it into Wireshark's filter bar as <code>ip.addr == 192.168.56.10</code> to see the exact packets behind the alert. This is the best way to explain a detection in your presentation.</p></div>
+<div class="card"><b>Troubleshooting</b>
+<ul><li><b>"scapy is not installed":</b> run <code>pip install scapy</code> and restart.</li>
+<li><b>No interfaces in box 3:</b> install Wireshark with TShark and Npcap, then restart this app (admin may be needed).</li>
+<li><b>No alerts:</b> the capture may be normal traffic, or too short. Thresholds are in <code>Config</code> inside aegisnet.py.</li></ul></div>
+"""
+
+
+def build_result(engine, sev=None):
+    alerts = engine.alerts
+    by_rule = collections.Counter(a.rule for a in alerts).most_common()
+    mx = max([n for _, n in by_rule], default=1)
+    rows = [a for a in alerts if not sev or a.severity == sev]
+    return dict(
+        source=LAST["source"], when=LAST["when"].strftime("%Y-%m-%d %H:%M:%S") if LAST["when"] else "",
+        packets=f"{engine.packets:,}", total=len(alerts), dropped=engine.dropped,
+        blocked=list(engine.enforcer.history),
+        by_rule=[(r, n, int(100 * n / mx)) for r, n in by_rule],
+        top=collections.Counter(a.src for a in alerts).most_common(5),
+        rows=[dict(time=dt.datetime.fromtimestamp(a.ts).strftime("%Y-%m-%d %H:%M:%S"), severity=a.severity,
+                   col=SEV_COL[a.severity], rule=a.rule, src=a.src, dst=a.dst, detail=a.detail, action=a.action)
+              for a in rows[:1000]])
+
+
+# --------------------------------------------------------------------------
+# Routes
+# --------------------------------------------------------------------------
+@app.route("/")
+def home():
+    sev = request.args.get("sev", "").upper()
+    sev = sev if sev in ag.SEV_ORDER else None
+    with LOCK:
+        engine = LAST["engine"]
+        err, notice = LAST["error"], LAST["notice"]
+        r = build_result(engine, sev) if engine else None
+    return page(DASH, "home", r=r, err=err, notice=notice, levels=list(ag.SEV_ORDER),
+                scapy=scapy_ok(), ifaces=tshark_interfaces())
+
+
+@app.route("/guide")
+def guide():
+    return page(GUIDE, "guide")
+
+
+@app.route("/demo", methods=["POST"])
+def demo():
+    engine, _ = run_engine(ag.demo_traffic(), "HIGH", [])
+    store(engine, "demo (simulated traffic)")
+    return redirect(url_for("home"))
+
+
+@app.route("/upload", methods=["POST"])
+def upload():
+    f = request.files.get("capture")
+    level = request.form.get("block_level", "HIGH")
+    level = level if level in ag.SEV_ORDER else "HIGH"
+    if not f or not f.filename:
+        store_error("Choose a capture file first.")
+        return redirect(url_for("home"))
+    fd, path = tempfile.mkstemp(suffix=".pcap")
+    os.close(fd)
+    try:
+        f.save(path)
+        analyse_pcap_file(path, os.path.basename(f.filename)[:80], level, parse_whitelist(request.form.get("whitelist")))
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return redirect(url_for("home"))
+
+
+@app.route("/capture", methods=["POST"])
+def capture():
+    ts = find_tshark()
+    ifaces = dict(tshark_interfaces())
+    iface = request.form.get("iface", "")
+    try:
+        seconds = max(5, min(60, int(request.form.get("seconds", "15"))))
+    except ValueError:
+        seconds = 15
+    if not ts or iface not in ifaces:
+        store_error("TShark or that interface is not available.")
+        return redirect(url_for("home"))
+    fd, path = tempfile.mkstemp(suffix=".pcap")
+    os.close(fd)
+    try:
+        proc = subprocess.run([ts, "-i", iface, "-a", f"duration:{seconds}", "-F", "pcap", "-w", path],
+                              capture_output=True, text=True, timeout=seconds + 25)
+        if proc.returncode != 0 or os.path.getsize(path) < 25:
+            msg = (proc.stderr or "").strip().splitlines()
+            store_error("Capture failed. " + (msg[-1] if msg else "Try running VS Code as administrator.")[:300])
+        else:
+            analyse_pcap_file(path, f"live capture ({seconds}s) on {ifaces[iface]}"[:100], "HIGH", [])
+    except subprocess.TimeoutExpired:
+        store_error("Capture took too long and was stopped.")
+    except Exception as exc:
+        store_error(f"Capture failed: {exc}")
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return redirect(url_for("home"))
+
+
+@app.route("/report.html")
+def report():
+    with LOCK:
+        engine, source = LAST["engine"], LAST["source"]
+    if not engine:
+        return redirect(url_for("home"))
+    d = tempfile.mkdtemp()
+    _, hp, _, _ = ag.write_reports(engine, d, source)
+    return send_file(hp, as_attachment=True, download_name="aegisnet_report.html")
+
+
+@app.route("/alerts.jsonl")
+def alerts_file():
+    with LOCK:
+        engine, source = LAST["engine"], LAST["source"]
+    if not engine:
+        return redirect(url_for("home"))
+    d = tempfile.mkdtemp()
+    jl, _, _, _ = ag.write_reports(engine, d, source)
+    return send_file(jl, as_attachment=True, download_name="aegisnet_alerts.jsonl")
+
+
+@app.route("/api/status")
+def api_status():
+    """Machine-readable status, handy for connecting other tools."""
+    with LOCK:
+        e = LAST["engine"]
+        if not e:
+            return jsonify(ready=False)
+        return jsonify(ready=True, source=LAST["source"], packets=e.packets, alerts=len(e.alerts), dropped=e.dropped,
+                       blocked=[ip for ip, _ in e.enforcer.history],
+                       by_rule=dict(collections.Counter(a.rule for a in e.alerts)))
+
+
+# --------------------------------------------------------------------------
+# Self test
+# --------------------------------------------------------------------------
+def selftest():
+    c = app.test_client()
+    for path in ("/", "/guide", "/api/status"):
+        assert c.get(path).status_code == 200, path
+    assert c.post("/demo").status_code == 302
+    html = c.get("/").get_data(as_text=True)
+    assert "TCP port scan" in html and "SYN flood" in html, "demo results missing"
+    assert c.get("/?sev=CRITICAL").status_code == 200
+    st = c.get("/api/status").get_json()
+    assert st["ready"] and st["alerts"] >= 7, st
+    assert c.get("/report.html").status_code == 200 and c.get("/alerts.jsonl").status_code == 200
+    # escaping: a hostile file name must not become markup
+    import io
+    c.post("/upload", data={"capture": (io.BytesIO(b"not a pcap"), "<script>x</script>.pcap"), "block_level": "HIGH"},
+           content_type="multipart/form-data")
+    html = c.get("/").get_data(as_text=True)
+    assert "<script>x</script>" not in html, "output not escaped"
+    if scapy_ok():
+        from scapy.all import IP, TCP, Ether, wrpcap
+        pk = [Ether() / IP(src="10.9.9.9", dst="10.0.0.5") / TCP(sport=40000, dport=p, flags="S") for p in range(1, 40)]
+        for i, x in enumerate(pk):
+            x.time = 1000 + i * 0.1
+        fd, tmp = tempfile.mkstemp(suffix=".pcap")
+        os.close(fd)
+        wrpcap(tmp, pk)
+        with open(tmp, "rb") as fh:
+            c.post("/upload", data={"capture": (fh, "scan.pcap"), "block_level": "HIGH"}, content_type="multipart/form-data")
+        os.remove(tmp)
+        html = c.get("/").get_data(as_text=True)
+        assert "TCP port scan" in html and "10.9.9.9" in html, "uploaded capture was not analysed"
+    print("SELFTEST PASSED: dashboard, demo, upload, reports, API and output escaping all work.")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--port", type=int, default=8001)
+    a = ap.parse_args()
+    if a.selftest:
+        selftest()
+    else:
+        print(f"AegisNet Web running. Open http://127.0.0.1:{a.port}  (Ctrl+C to stop)")
+        app.run(host="127.0.0.1", port=a.port, debug=False)
